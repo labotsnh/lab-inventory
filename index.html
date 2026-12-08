@@ -766,14 +766,17 @@ function printMyRequests(){
   <div class="card">
     <h3><i class="ti ti-history" style="color:var(--blue)"></i> Stock In History</h3>
     <div style="display:flex;gap:8px;margin-bottom:10px;align-items:center">
-      <input type="date" id="si-filter-date" onchange="loadSIHist()" style="width:150px;padding:6px 10px;font-size:12px">
+      <span style="font-size:12px;color:var(--muted);white-space:nowrap">ពី</span>
+      <input type="date" id="si-filter-from" onchange="loadSIHist()" title="ពីថ្ងៃទី (From)" style="width:140px;padding:6px 10px;font-size:12px">
+      <span style="font-size:12px;color:var(--muted);white-space:nowrap">ដល់</span>
+      <input type="date" id="si-filter-to" onchange="loadSIHist()" title="ដល់ថ្ងៃទី (To)" style="width:140px;padding:6px 10px;font-size:12px">
       <select id="si-filter-src" onchange="loadSIHist()" style="width:130px;padding:6px 10px;font-size:12px">
         <option value="">ទាំងអស់ Source</option>
         <option>TSNH</option><option>CMS</option><option>លទ្ធកម្ម</option><option>Free</option>
       </select>
       <button class="btn btn-sm" onclick="printStockIn()" title="បើក Print Dialog — ជ្រើសរើស 'Save as PDF' ដើម្បីរក្សាទុកជា PDF"><i class="ti ti-file-type-pdf"></i> Print PDF</button>
       <button class="btn btn-sm" onclick="exportStockInHistoryWord()"><i class="ti ti-file-type-doc"></i> Print Word</button>
-      <button class="btn btn-sm" onclick="document.getElementById('si-filter-date').value='';document.getElementById('si-filter-src').value='';loadSIHist()">Clear</button>
+      <button class="btn btn-sm" onclick="document.getElementById('si-filter-from').value='';document.getElementById('si-filter-to').value='';document.getElementById('si-filter-src').value='';loadSIHist()">Clear</button>
       <button class="btn btn-sm" onclick="openHistLabelModal()" style="background:#7c3aed;color:#fff;border-color:#7c3aed;margin-left:auto"><i class="ti ti-barcode"></i> Print Label (Selected)</button>
     </div>
     <div style="overflow:auto;max-height:420px">
@@ -4111,11 +4114,30 @@ async function saveEditStockInLog(logId,itemCode,oldQty,lot,dateStr){
   if(document.getElementById('page-inventory')?.classList.contains('active'))loadInventory(true);
 }
 
+// Stock In History date-range filter (From – To, inclusive). Either end may be left empty.
+// If From is later than To the two are swapped so the user never gets an empty list by mistake.
+function getSIDateRange(){
+  let from=document.getElementById('si-filter-from')?.value||'';
+  let to=document.getElementById('si-filter-to')?.value||'';
+  if(from&&to&&from>to){let t=from;from=to;to=t;}
+  return {from,to};
+}
+function applySIDateFilter(q){
+  let {from,to}=getSIDateRange();
+  if(from)q=q.gte('date',from);
+  if(to)q=q.lte('date',to);
+  return q;
+}
+function siDateRangeLabel(){
+  let {from,to}=getSIDateRange();
+  return from&&to?(from===to?from:from+' → '+to):from?('From '+from):to?('Until '+to):'';
+}
+
 async function loadSIHist(){
-  let filterDate=document.getElementById('si-filter-date')?.value||'';
   let filterSrc=document.getElementById('si-filter-src')?.value||'';
-  let q=db.from('stock_in_log').select('*').order('created_at',{ascending:false}).limit(100);
-  if(filterDate)q=q.eq('date',filterDate);
+  let hasRange=!!(getSIDateRange().from||getSIDateRange().to);
+  let q=db.from('stock_in_log').select('*').order('created_at',{ascending:false}).limit(hasRange?2000:100);
+  q=applySIDateFilter(q);
   if(filterSrc)q=q.eq('source',filterSrc);
   let {data:logs,error:siErr}=await q;
   let el=document.getElementById('si-hist');if(!el)return;
@@ -4563,10 +4585,10 @@ async function printStockIn(){
 // picks Save as PDF) and "Print Word" (exportStockInHistoryWord → downloads a
 // .doc file) so both stay in sync with one source of truth for the report layout.
 async function buildStockInHistoryReportHTML(){
-  let filterDate=document.getElementById('si-filter-date')?.value||'';
+  let filterDate=siDateRangeLabel();
   let filterSrc=document.getElementById('si-filter-src')?.value||'';
-  let q=db.from('stock_in_log').select('*').order('date',{ascending:false}).limit(500);
-  if(filterDate)q=q.eq('date',filterDate);
+  let q=db.from('stock_in_log').select('*').order('date',{ascending:false}).limit(2000);
+  q=applySIDateFilter(q);
   if(filterSrc)q=q.eq('source',filterSrc);
   let {data:logs}=await q;
   logs=logs||[];
@@ -4714,10 +4736,10 @@ async function exportStockInHistoryWord(){
 }
 
 async function exportStockInExcel(){
-  let filterDate=document.getElementById('si-filter-date')?.value||'';
+  let filterDate=siDateRangeLabel();
   let filterSrc=document.getElementById('si-filter-src')?.value||'';
   let q=db.from('stock_in_log').select('*').order('date',{ascending:false}).limit(5000);
-  if(filterDate)q=q.eq('date',filterDate);
+  q=applySIDateFilter(q);
   if(filterSrc)q=q.eq('source',filterSrc);
   let {data:logs}=await q;
   logs=logs||[];
