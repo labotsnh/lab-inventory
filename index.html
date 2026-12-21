@@ -284,6 +284,17 @@ td{font-size:13px}
   .search-bar{flex-direction:column;align-items:stretch}
   .search-bar select,.search-bar input{width:100%}
   .modal{padding:16px;width:min(94vw,960px)}
+  .two-col>*,.card,.page{min-width:0;max-width:100%}
+  .page-header>div{display:flex;flex-wrap:wrap;gap:8px;width:100%}
+  .page-header>div>.btn,.page-header>div>label.btn{flex:1 1 140px;justify-content:center}
+  #scan-preview{width:100%!important;min-width:0!important}
+  .barcode-zone{padding:12px}
+  .barcode-zone i{font-size:26px;margin-bottom:2px}
+  .barcode-zone p{font-size:12px}
+  input:not([type=checkbox]):not([type=radio]):not([type=file]),select,textarea{min-height:44px;font-size:16px!important}
+  .btn:not(.btn-xs):not(.btn-sm){min-height:44px}
+  #bc-in-drop,#bc-out-drop,#so-search-drop{max-height:55vh!important}
+  .suggest-row{padding:12px!important}
   table{font-size:12px}
   th,td{padding:6px 8px!important}
 }
@@ -805,10 +816,13 @@ function printMyRequests(){
     <div>
       <div class="card">
         <h3><i class="ti ti-barcode" style="color:var(--red)"></i> Scan / Enter Item Code</h3>
-        <div class="barcode-zone" onclick="document.getElementById('bc-out').focus()" style="border-color:#f09595">
+        <div class="barcode-zone" onclick="document.getElementById('bc-out').focus()" style="border-color:#f09595;position:relative">
           <i class="ti ti-scan" style="color:#f09595"></i>
-          <p>Click here → Scan or type Item Code → Enter</p>
-          <input type="text" id="bc-out" placeholder="Item Code..." onkeydown="if(event.key==='Enter')lookupStockOut()">
+          <p>Click here → Scan, or type Item Code / name → Enter</p>
+          <input type="text" id="bc-out" placeholder="Item Code or name..." autocomplete="off"
+            onkeydown="if(event.key==='Enter'){document.getElementById('bc-out-drop').style.display='none';lookupStockOut();}"
+            oninput="searchBcOutByName(this.value)" onfocus="searchBcOutByName(this.value)">
+          <div id="bc-out-drop" style="display:none;position:absolute;z-index:50;left:0;right:0;top:100%;background:#fff;border:1.5px solid var(--red);border-radius:8px;box-shadow:0 8px 24px rgba(0,0,0,.13);max-height:280px;overflow-y:auto;text-align:left"></div>
         </div>
         <button class="btn btn-danger" onclick="lookupStockOut()" style="width:100%"><i class="ti ti-search"></i> Find Item</button>
         <button class="btn" onclick="openCameraScan('bc-out',lookupStockOut)" style="width:100%;margin-top:8px;background:#185fa5;color:#fff;border-color:#185fa5"><i class="ti ti-camera"></i> 📷 Scan with camera</button>
@@ -2959,7 +2973,7 @@ async function loadInventory(forceRefresh){
   let items=_invFullCache.slice();
   if(cat)items=items.filter(i=>i.category===cat);
   if(src)items=items.filter(i=>i.source===src);
-  if(search)items=items.filter(i=>`${i.code}${i.name}${i.category}${i.ref||''}`.toLowerCase().includes(search.toLowerCase()));
+  if(search){let ex=items.filter(i=>`${i.code}${i.name}${i.category}${i.ref||''}`.toLowerCase().includes(search.toLowerCase()));items=ex.length?ex:fuzzySearchItems(search,items,500);}
   if(status)items=items.filter(i=>(i.balance<=i.min_stock?'REORDER':'OK')===status);
   // NOTE: allItems is intentionally NOT reassigned here anymore. It used to be set to
   // this page's filtered subset, which silently broke item lookup (search/scan/find)
@@ -3669,25 +3683,107 @@ function parseGS1Barcode(raw){
 
 // Live search-by-name/code dropdown for the Smart Scan input — helps when
 // staff don't remember the exact item code and just want to type the name.
-function searchBcInByName(q){
-  let drop=document.getElementById('bc-in-drop');
+
+// ===== Typo-tolerant item search =====
+function _fzNorm(s){return String(s==null?'':s).toLowerCase().replace(/[^a-z0-9\u1780-\u17ff]+/g,' ').trim();}
+function _fzDist(a,b,max){
+  if(a===b)return 0;
+  let la=a.length,lb=b.length;
+  if(Math.abs(la-lb)>max)return max+1;
+  let p2=null,p1=new Array(lb+1),cur=new Array(lb+1);
+  for(let j=0;j<=lb;j++)p1[j]=j;
+  for(let i=1;i<=la;i++){
+    cur[0]=i;let rowMin=i;
+    for(let j=1;j<=lb;j++){
+      let c=a.charCodeAt(i-1)===b.charCodeAt(j-1)?0:1;
+      let v=Math.min(p1[j]+1,cur[j-1]+1,p1[j-1]+c);
+      if(p2&&i>1&&j>1&&a.charCodeAt(i-1)===b.charCodeAt(j-2)&&a.charCodeAt(i-2)===b.charCodeAt(j-1))v=Math.min(v,p2[j-2]+1);
+      cur[j]=v;if(v<rowMin)rowMin=v;
+    }
+    if(rowMin>max)return max+1;
+    p2=p1;p1=cur;cur=new Array(lb+1);
+  }
+  return p1[lb];
+}
+let _fzCache=new WeakMap();
+function _fzIndex(it){
+  let c=_fzCache.get(it);
+  if(c)return c;
+  let fields=[it.code,it.ref,it.barcode,it.name,it.category,it.size];
+  let words=[];
+  fields.forEach(f=>{let n=_fzNorm(f);if(n)n.split(' ').forEach(w=>{if(w&&!words.includes(w))words.push(w);});});
+  let hay=_fzNorm(fields.join(' '));
+  c={words,hay,hayCompact:hay.replace(/ /g,''),compactCode:_fzNorm(it.code).replace(/ /g,''),compactRef:_fzNorm(it.ref).replace(/ /g,'')};
+  _fzCache.set(it,c);
+  return c;
+}
+function _fzTokenScore(t,ix){
+  if(ix.hay.includes(t)||ix.hayCompact.includes(t)){
+    let s=100;
+    if(ix.words.includes(t))s+=30;
+    else if(ix.words.some(w=>w.startsWith(t)))s+=15;
+    return s;
+  }
+  let max=t.length<=3?0:t.length<=5?1:t.length<=9?2:3;
+  if(!max)return 0;
+  let best=0;
+  for(let w of ix.words){
+    let d=_fzDist(t,w,max);
+    if(d>max&&w.length>t.length)d=_fzDist(t,w.slice(0,t.length),max);
+    if(d<=max)best=Math.max(best,70-d*18);
+  }
+  for(let cc of [ix.compactCode,ix.compactRef]){
+    if(cc&&cc.length>=3){
+      let d=_fzDist(t,cc,max);
+      if(d>max&&cc.length>t.length)d=_fzDist(t,cc.slice(0,t.length),max);
+      if(d<=max)best=Math.max(best,75-d*18);
+    }
+  }
+  return best;
+}
+// Ranked best-first; every query word must match (exactly or within a few typos).
+function fuzzySearchItems(q,items,limit){
+  let toks=_fzNorm(q).split(' ').filter(Boolean);
+  if(!toks.length)return [];
+  let qc=toks.join('');
+  let out=[];
+  for(let it of items){
+    let ix=_fzIndex(it);
+    let total=0,ok=true;
+    for(let t of toks){let sc=_fzTokenScore(t,ix);if(!sc){ok=false;break;}total+=sc;}
+    if(!ok&&toks.length>1){let sc=_fzTokenScore(qc,ix);if(sc){ok=true;total=sc*toks.length;}}
+    if(!ok)continue;
+    let score=total/toks.length;
+    if(ix.compactCode===qc||ix.compactRef===qc)score+=200;
+    out.push({item:it,score});
+  }
+  out.sort((a,b)=>b.score-a.score||String(a.item.name).localeCompare(String(b.item.name)));
+  return out.slice(0,limit||30).map(o=>o.item);
+}
+function renderItemSuggest(dropId,matches,pickFn,q){
+  let drop=document.getElementById(dropId);
   if(!drop)return;
-  let kw=(q||'').trim().toLowerCase();
-  if(kw.length<2){drop.style.display='none';return;}
-  let matches=allItems.filter(i=>(i.code+i.name).toLowerCase().includes(kw)).slice(0,30);
   if(!matches.length){
-    drop.innerHTML='<div style="padding:12px;text-align:center;color:var(--muted);font-size:12px">No Item found matching "'+q+'"</div>';
+    drop.innerHTML='<div style="padding:12px;text-align:center;color:var(--muted);font-size:13px">No Item found matching "'+String(q||'').replace(/[<>&"]/g,'')+'"</div>';
     drop.style.display='block';
     return;
   }
   drop.innerHTML=matches.map(i=>`
-    <div onclick="pickBcInItem('${i.code}')" style="padding:8px 12px;cursor:pointer;border-bottom:1px solid #f0f0f0"
+    <div class="suggest-row" onclick="${pickFn}('${String(i.code).replace(/'/g,"\\'")}')" style="padding:10px 12px;cursor:pointer;border-bottom:1px solid #f0f0f0;text-align:left"
       onmouseover="this.style.background='#edf4ff'" onmouseout="this.style.background=''">
       <code style="font-size:11px;background:#f0f4ff;padding:2px 6px;border-radius:4px;color:#185fa5">${i.code}</code>
       <span style="font-size:13px;font-weight:500;margin-left:6px">${i.name}</span>
-      <span style="font-size:11px;color:var(--muted);margin-left:6px">${i.category||''} · Balance: ${i.balance||0}</span>
+      <div style="font-size:11px;color:var(--muted);margin-top:2px">${i.category||''} · Balance: ${i.balance||0} ${i.unit||''}</div>
     </div>`).join('');
   drop.style.display='block';
+}
+
+function searchBcInByName(q){
+  let drop=document.getElementById('bc-in-drop');
+  if(!drop)return;
+  let kw=(q||'').trim();
+  if(kw.length<2){drop.style.display='none';return;}
+  renderItemSuggest('bc-in-drop',fuzzySearchItems(kw,allItems,30),'pickBcInItem',kw);
 }
 
 function pickBcInItem(code){
@@ -3746,6 +3842,17 @@ async function smartScan(){
   if(!item&&parsed.code&&parsed.code.length>2){
     item=allItems.find(i=>i.name.toLowerCase().includes(parsed.code.toLowerCase()));
     if(item)matchMethod='Name search';
+  }
+
+  // Typo-tolerant fallback: one clear match is used, otherwise show a suggestion list
+  if(!item){
+    let fz=fuzzySearchItems(raw,allItems,12);
+    if(fz.length===1){item=fz[0];matchMethod='Similar name';}
+    else if(fz.length>1){
+      renderItemSuggest('bc-in-drop',fz,'pickBcInItem',raw);
+      toast('Did you mean one of these? Choose an item from the list','info');
+      return;
+    }
   }
 
   if(!item){
@@ -4324,16 +4431,37 @@ function handleExcelUpload(e){
 }
 
 // ===== STOCK OUT MANUAL =====
+function searchBcOutByName(q){
+  let drop=document.getElementById('bc-out-drop');
+  if(!drop)return;
+  let kw=(q||'').trim();
+  if(kw.length<2){drop.style.display='none';return;}
+  renderItemSuggest('bc-out-drop',fuzzySearchItems(kw,allItems,30),'pickBcOutItem',kw);
+}
+function pickBcOutItem(code){
+  let inp=document.getElementById('bc-out');
+  if(inp)inp.value=code;
+  let drop=document.getElementById('bc-out-drop');
+  if(drop)drop.style.display='none';
+  lookupStockOut();
+}
+
 async function lookupStockOut(){
   let val=document.getElementById('bc-out').value.trim();
   if(!val){toast('Please enter an Item Code!','error');return}
   let {data:items}=await db.from('items').select('*');
-  let item=items&&(
-    items.find(i=>i.code.toLowerCase()===val.toLowerCase())||
+  items=items||[];
+  let item=items.find(i=>i.code.toLowerCase()===val.toLowerCase())||
     items.find(i=>i.ref&&i.ref.toLowerCase()===val.toLowerCase())||
-    items.find(i=>i.name.toLowerCase().includes(val.toLowerCase()))
-  );
-  if(!item){toast('Not found: '+val,'error');return}
+    items.find(i=>i.barcode&&String(i.barcode).toLowerCase()===val.toLowerCase())||
+    items.find(i=>i.name.toLowerCase()===val.toLowerCase());
+  if(!item){
+    let fz=fuzzySearchItems(val,items,12);
+    if(!fz.length){toast('Not found: '+val,'error');return}
+    if(fz.length===1)item=fz[0];
+    else{renderItemSuggest('bc-out-drop',fz,'pickBcOutItem',val);toast('Did you mean one of these? Choose an item from the list','info');return}
+  }
+  let dropEl=document.getElementById('bc-out-drop');if(dropEl)dropEl.style.display='none';
 
   // Load lots with balance > 0, sorted FEFO
   let {data:lots}=await db.from('item_lots').select('*')
@@ -6186,7 +6314,7 @@ function soSearchItems(q){
     if(uv.items.includes(i.code))return true;
     return false;
   });
-  let filtered=kw?visItems.filter(i=>(i.code+' '+i.name).toLowerCase().includes(kw)):visItems.slice(0,60);
+  let filtered=kw?fuzzySearchItems(kw,visItems,80):visItems.slice(0,60);
   if(!filtered.length){
     drop.style.display='block';
     drop.innerHTML='<div style="padding:12px;color:var(--muted);font-size:12px;text-align:center">Item not found</div>';
@@ -6268,6 +6396,17 @@ async function staffScanStockOut(val){
   if(!item){
     // Try partial match
     item=allItems.find(i=>i.code.toLowerCase().includes(val.toLowerCase())||i.name.toLowerCase().includes(val.toLowerCase()));
+  }
+  if(!item){
+    let fz=fuzzySearchItems(val,allItems,60);
+    if(fz.length===1)item=fz[0];
+    else if(fz.length>1){
+      let inp=document.getElementById('so-scan-input');
+      if(inp)inp.value=val;
+      soSearchItems(val);
+      toast('Did you mean one of these? Choose an item from the list','info');
+      return;
+    }
   }
   if(!item){toast('Item not found: '+val,'error');return;}
   // Load lots for FEFO
@@ -7979,7 +8118,7 @@ async function exportInventoryExcel(){
   if(src)q=q.eq('source',src);
   let {data:items}=await q;
   items=items||[];
-  if(search)items=items.filter(i=>`${i.code}${i.name}${i.category}${i.ref||''}`.toLowerCase().includes(search.toLowerCase()));
+  if(search){let ex=items.filter(i=>`${i.code}${i.name}${i.category}${i.ref||''}`.toLowerCase().includes(search.toLowerCase()));items=ex.length?ex:fuzzySearchItems(search,items,500);}
   if(status)items=items.filter(i=>(i.balance<=i.min_stock?'REORDER':'OK')===status);
 
   function fmtDate(d){if(!d)return '';let dt=new Date(d);return isNaN(dt)?d:dt.toLocaleDateString('en-GB',{day:'2-digit',month:'short',year:'numeric'})}
@@ -8167,7 +8306,7 @@ async function printInventory(){
   if(src)q=q.eq('source',src);
   let {data:items}=await q;
   items=items||[];
-  if(search)items=items.filter(i=>`${i.code}${i.name}${i.category}${i.ref||''}`.toLowerCase().includes(search.toLowerCase()));
+  if(search){let ex=items.filter(i=>`${i.code}${i.name}${i.category}${i.ref||''}`.toLowerCase().includes(search.toLowerCase()));items=ex.length?ex:fuzzySearchItems(search,items,500);}
   if(status)items=items.filter(i=>(i.balance<=i.min_stock?'REORDER':'OK')===status);
 
   function fd(d){if(!d)return '-';let dt=new Date(d);return isNaN(dt)?d:dt.toLocaleDateString('en-GB',{day:'2-digit',month:'short',year:'numeric'})}
