@@ -849,13 +849,21 @@ function printMyRequests(){
     </div>
     <div class="card">
       <h3><i class="ti ti-history" style="color:var(--red)"></i> Stock Out History</h3>
-      <div style="display:flex;gap:8px;margin-bottom:10px;flex-wrap:wrap">
-        <input type="date" id="so-filter-date" onchange="loadSOHist()" style="width:150px;padding:6px 10px;font-size:12px">
-        <select id="so-filter-dept" onchange="loadSOHist()" style="width:150px;padding:6px 10px;font-size:12px">
+      <div style="display:flex;gap:8px;margin-bottom:10px;flex-wrap:wrap;align-items:flex-end">
+        <div><div style="font-size:11px;color:var(--muted);margin-bottom:2px">From date</div>
+          <input type="date" id="so-filter-from" onchange="loadSOHist()" style="width:150px;padding:6px 10px;font-size:12px"></div>
+        <div><div style="font-size:11px;color:var(--muted);margin-bottom:2px">To date</div>
+          <input type="date" id="so-filter-to" onchange="loadSOHist()" style="width:150px;padding:6px 10px;font-size:12px"></div>
+        <div><div style="font-size:11px;color:var(--muted);margin-bottom:2px">Dept / Ward</div>
+          <select id="so-filter-dept" onchange="loadSOHist()" style="width:150px;padding:6px 10px;font-size:12px">
           <option value="">All Dept/Ward</option>
-        </select>
-        <button class="btn btn-sm" onclick="document.getElementById('so-filter-date').value='';document.getElementById('so-filter-dept').value='';loadSOHist()">Clear</button>
+        </select></div>
+        <div style="flex:1 1 180px"><div style="font-size:11px;color:var(--muted);margin-bottom:2px">Search staff name</div>
+          <input type="text" id="so-filter-user" list="so-user-list" placeholder="e.g. lina, chheng thearith..." autocomplete="off" oninput="clearTimeout(window._soUT);window._soUT=setTimeout(loadSOHist,300)" style="width:100%;padding:6px 10px;font-size:12px">
+          <datalist id="so-user-list"></datalist></div>
+        <button class="btn btn-sm" onclick="['so-filter-from','so-filter-to','so-filter-dept','so-filter-user'].forEach(i=>document.getElementById(i).value='');loadSOHist()">Clear</button>
       </div>
+      <div id="so-user-summary" style="display:none;margin-bottom:12px"></div>
       <div style="overflow:auto;max-height:420px">
         <table><thead><tr>
           <th>Date</th><th>Code</th><th>Name</th><th>Ref.</th><th>Lot</th><th>Expiry</th><th>Unit</th><th>Size</th>
@@ -4660,26 +4668,94 @@ async function submitManualStockOut(){
   loadSOHist();
   toast('Stock Out -'+qty+' ['+item.code+'] successfully!');
 }
+function getSOFilters(){
+  let from=document.getElementById('so-filter-from')?.value||'';
+  let to=document.getElementById('so-filter-to')?.value||'';
+  if(from&&to&&from>to){let t=from;from=to;to=t;}
+  return {from,to,dept:document.getElementById('so-filter-dept')?.value||'',user:(document.getElementById('so-filter-user')?.value||'').trim()};
+}
+// Staff whose name / username matches the typed text (all words must match; one typo allowed per word)
+function soMatchUsers(txt){
+  let toks=_fzNorm(txt).split(' ').filter(Boolean);
+  if(!toks.length)return null;
+  return allUsers.filter(u=>{
+    let nm=_fzNorm((u.full_name||'')+' '+(u.username||''));
+    let words=nm.split(' ').filter(Boolean);
+    return toks.every(t=>nm.includes(t)||(t.length>=3&&words.some(w=>_fzDist(t,w,1)<=1)));
+  });
+}
+function soFilterLabel(f){
+  let p=[];
+  if(f.from||f.to)p.push('Date: '+(f.from?fd(f.from):'...')+' → '+(f.to?fd(f.to):'...'));
+  if(f.dept)p.push('Dept/Ward: '+f.dept);
+  if(f.user)p.push('Staff: '+f.user);
+  return p;
+}
+// Loads stock_out_log with all filters applied. Each row gets _owner = the staff member it belongs to
+// (the requester for approved requests, otherwise whoever recorded it).
+async function fetchSOLogs(limit){
+  let f=getSOFilters();
+  let q=db.from('stock_out_log').select('*').order('date',{ascending:false}).order('created_at',{ascending:false}).limit(limit);
+  if(f.from)q=q.gte('date',f.from);
+  if(f.to)q=q.lte('date',f.to);
+  let {data:logs,error}=await q;
+  if(error)return {error,logs:[],f};
+  logs=logs||[];
+  if(f.dept)logs=logs.filter(l=>l.department===f.dept||l.ward===f.dept);
+  let rids=[...new Set(logs.map(l=>l.request_id).filter(Boolean))];
+  let reqMap={};
+  for(let i=0;i<rids.length;i+=150){
+    let {data:rq}=await db.from('requests').select('id,requested_by').in('id',rids.slice(i,i+150));
+    (rq||[]).forEach(r=>reqMap[r.id]=r.requested_by);
+  }
+  logs.forEach(l=>{l._owner=(l.request_id&&reqMap[l.request_id])||l.created_by;l._viaReq=!!l.request_id;});
+  if(f.user){
+    let ids=new Set((soMatchUsers(f.user)||[]).map(u=>u.id));
+    logs=logs.filter(l=>ids.has(l._owner));
+  }
+  return {logs,f};
+}
+// Month-by-month list of what a staff member received (approved requests) and used
+function renderSOUserSummary(logs,f){
+  let box=document.getElementById('so-user-summary');if(!box)return;
+  if(!f.user){box.style.display='none';box.innerHTML='';return;}
+  let map={};
+  logs.forEach(l=>{
+    let m=String(l.date||'').slice(0,7)||'-';
+    let who=userName(l._owner);
+    let k=m+'|'+who+'|'+l.item_code;
+    let r=map[k]||(map[k]={m,who,code:l.item_code,name:l.item_name,unit:l.unit||'',recv:0,used:0});
+    if(l._viaReq)r.recv+=l.qty||0;else r.used+=l.qty||0;
+  });
+  let rows=Object.values(map).sort((a,b)=>b.m.localeCompare(a.m)||a.who.localeCompare(b.who)||String(a.name).localeCompare(String(b.name)));
+  box.style.display='block';
+  if(!rows.length){box.innerHTML='<div class="empty" style="padding:10px">No usage found for "'+f.user.replace(/[<>&"]/g,'')+'"</div>';return;}
+  let mname=m=>{let [y,mm]=m.split('-');let n=['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'][(+mm||1)-1];return mm?n+' '+y:m;};
+  let totU=rows.reduce((a,r)=>a+r.used,0),totR=rows.reduce((a,r)=>a+r.recv,0);
+  box.innerHTML=`<div style="font-weight:600;font-size:13px;margin-bottom:6px"><i class="ti ti-user-search"></i> Staff usage by month <span style="font-weight:400;color:var(--muted);font-size:12px">— Received = approved to staff, Used = withdrawn by staff</span></div>
+    <div style="overflow:auto;max-height:300px;border:1px solid var(--border);border-radius:8px"><table><thead><tr><th>Month</th><th>Staff</th><th>Code</th><th>Item</th><th style="text-align:right">Received</th><th style="text-align:right">Used</th></tr></thead><tbody>`+
+    rows.map(r=>`<tr><td style="white-space:nowrap">${mname(r.m)}</td><td>${r.who}</td><td><code>${r.code}</code></td><td>${r.name||''}</td><td style="text-align:right">${r.recv||'-'}</td><td style="text-align:right;font-weight:600;color:var(--red)">${r.used?'-'+r.used:'-'} ${r.used?r.unit:''}</td></tr>`).join('')+
+    `</tbody><tfoot><tr><td colspan="4" style="font-weight:600">Total</td><td style="text-align:right;font-weight:600">${totR}</td><td style="text-align:right;font-weight:600;color:var(--red)">-${totU}</td></tr></tfoot></table></div>`;
+}
+
 async function loadSOHist(){
-  // populate dept filter
   let deptSel=document.getElementById('so-filter-dept');
   if(deptSel&&deptSel.options.length<=1){
     [...DEPTS,...WARDS].forEach(w=>{let o=document.createElement('option');o.value=w;o.text=w;deptSel.appendChild(o)});
   }
-  let filterDate=document.getElementById('so-filter-date')?.value||'';
-  let filterDept=document.getElementById('so-filter-dept')?.value||'';
-  let q=db.from('stock_out_log').select('*').order('created_at',{ascending:false}).limit(200);
-  if(filterDate)q=q.eq('date',filterDate);
-  let {data:logs,error:soErr}=await q;
+  let dl=document.getElementById('so-user-list');
+  if(dl&&!dl.options.length)dl.innerHTML=allUsers.filter(u=>u.role!=='admin').map(u=>`<option value="${(u.full_name||u.username||'').replace(/"/g,'&quot;')}">`).join('');
+  let f0=getSOFilters();
+  let {logs,f,error:soErr}=await fetchSOLogs((f0.user||f0.from||f0.to)?5000:300);
   if(soErr){
     console.error('[StockOut History] Supabase error:',soErr);
     let el2=document.getElementById('so-hist');
     if(el2)el2.innerHTML='<tr><td colspan="13"><div class="empty" style="color:var(--red)">Error: '+( soErr.message||soErr.code)+' — please check the RLS Policy on stock_out_log</div></td></tr>';
     return;
   }
-  logs=logs||[];
-  if(filterDept)logs=logs.filter(l=>l.department===filterDept||l.ward===filterDept);
+  renderSOUserSummary(logs,f);
   let el=document.getElementById('so-hist');if(!el)return;
+  logs=logs.slice(0,f.user||f.from||f.to?2000:200);
   el.innerHTML=logs.length?logs.map(l=>{
     let item=allItems.find(i=>i.code===l.item_code);
     let ref=l.item_ref||item?.ref||'-';
@@ -4699,7 +4775,7 @@ async function loadSOHist(){
       <td style="font-size:12px">${l.department||'-'}</td>
       <td style="font-size:12px">${l.ward||'-'}</td>
       <td>${srcBadge(l.source)}</td>
-      <td style="font-size:12px;color:var(--muted)">${userName(l.created_by)}</td>
+      <td style="font-size:12px;color:var(--muted)">${l._viaReq&&l._owner?userName(l._owner)+' <span style="font-size:10px">(approved by '+userName(l.created_by)+')</span>':userName(l.created_by)}</td>
     </tr>`;
   }).join(''):'<tr><td colspan="13"><div class="empty">No history</div></td></tr>';
 }
@@ -4925,17 +5001,8 @@ async function exportStockInExcel(){
 }
 
 async function printStockOut(){
-  let filterDate=document.getElementById('so-filter-date')?.value||'';
-  let filterDept=document.getElementById('so-filter-dept')?.value||'';
-  let q=db.from('stock_out_log').select('*').order('date',{ascending:false}).limit(500);
-  if(filterDate)q=q.eq('date',filterDate);
-  let {data:logs}=await q;
-  logs=logs||[];
-  if(filterDept)logs=logs.filter(l=>l.department===filterDept||l.ward===filterDept);
-
-  let filterInfo=[];
-  if(filterDate)filterInfo.push('Date: '+filterDate);
-  if(filterDept)filterInfo.push('Dept/Ward: '+filterDept);
+  let {logs}=await fetchSOLogs(5000);
+  let filterInfo=soFilterLabel(getSOFilters());
   let totalQty=logs.reduce((a,l)=>a+(l.qty||0),0);
 
   // Group by dept for summary
@@ -5018,13 +5085,7 @@ async function printStockOut(){
 }
 
 async function exportStockOutExcel(){
-  let filterDate=document.getElementById('so-filter-date')?.value||'';
-  let filterDept=document.getElementById('so-filter-dept')?.value||'';
-  let q=db.from('stock_out_log').select('*').order('date',{ascending:false}).limit(5000);
-  if(filterDate)q=q.eq('date',filterDate);
-  let {data:logs}=await q;
-  logs=logs||[];
-  if(filterDept)logs=logs.filter(l=>l.department===filterDept||l.ward===filterDept);
+  let {logs}=await fetchSOLogs(5000);
 
   function fmtDate(d){if(!d)return '';let dt=new Date(d);return isNaN(dt)?d:dt.toLocaleDateString('en-GB',{day:'2-digit',month:'short',year:'numeric'})}
 
@@ -5054,7 +5115,7 @@ async function exportStockOutExcel(){
       name:'Stock Out Detail',
       data:[
         ['TSNHL Lab — Stock Out Report'],
-        ['Exported: '+new Date().toLocaleString('en-GB')+(filterDate?' | Date: '+filterDate:'')+(filterDept?' | Dept/Ward: '+filterDept:'')],
+        ['Exported: '+new Date().toLocaleString('en-GB')+(soFilterLabel(getSOFilters()).length?' | '+soFilterLabel(getSOFilters()).join(' | '):'')],
         ['Total Records: '+logs.length+' | Total Qty Out: '+totalQty],
         [],
         headers,
